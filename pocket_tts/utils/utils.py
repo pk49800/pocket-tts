@@ -10,13 +10,29 @@ from huggingface_hub import hf_hub_download
 from torch import nn
 
 PROJECT_ROOT = Path(__file__).parent.parent.parent
+DEFAULT_VOICES_DIR = PROJECT_ROOT / "scripts" / "default_voices"
+
+
+def _load_local_voices() -> dict:
+    voices = {}
+    if DEFAULT_VOICES_DIR.exists():
+        for voice_file in DEFAULT_VOICES_DIR.glob("*.safetensors"):
+            voice_name = voice_file.stem
+            voices[voice_name] = str(voice_file)
+    return voices
+
+
+_local_voices = _load_local_voices()
 
 _voices_names = ["alba", "marius", "javert", "jean", "fantine", "cosette", "eponine", "azelma"]
 PREDEFINED_VOICES = {
-    # don't forget to change this
     x: f"hf://kyutai/pocket-tts-without-voice-cloning/embeddings_v2/{x}.safetensors@2578fed2380333b621689eaed6fe144cf69dfeb3"
     for x in _voices_names
 }
+
+for name, path in _local_voices.items():
+    if name not in PREDEFINED_VOICES:
+        PREDEFINED_VOICES[name] = path
 
 
 def make_cache_directory() -> Path:

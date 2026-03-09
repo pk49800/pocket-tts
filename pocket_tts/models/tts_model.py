@@ -395,6 +395,7 @@ class TTSModel(nn.Module):
         max_tokens: int = MAX_TOKEN_PER_CHUNK,
         frames_after_eos: int | None = None,
         copy_state: bool = True,
+        seed: int | None = None,
     ) -> torch.Tensor:
         """Generate complete audio tensor from text input.
 
@@ -451,6 +452,7 @@ class TTSModel(nn.Module):
             frames_after_eos=frames_after_eos,
             copy_state=copy_state,
             max_tokens=max_tokens,
+            seed=seed,
         ):
             audio_chunks.append(chunk)
         return torch.cat(audio_chunks, dim=0)
@@ -463,6 +465,7 @@ class TTSModel(nn.Module):
         max_tokens: int = MAX_TOKEN_PER_CHUNK,
         frames_after_eos: int | None = None,
         copy_state: bool = True,
+        seed: int | None = None,
     ):
         """Generate audio streaming chunks from text input.
 
@@ -515,23 +518,22 @@ class TTSModel(nn.Module):
             real-time factor (RTF) metrics.
         """
 
-        # This is a very simplistic way of handling long texts. We could do much better
-        # by using teacher forcing, but it would be a bit slower.
-        # TODO: add the teacher forcing method for long texts where we use the audio of one chunk
-        # as conditioning for the next chunk.
+        if seed is not None and seed > 0:
+            torch.manual_seed(seed)
+
         chunks = split_into_best_sentences(
             self.flow_lm.conditioner.tokenizer, text_to_generate, max_tokens
         )
 
         for chunk in chunks:
-            text_to_generate, frames_after_eos_guess = prepare_text_prompt(chunk)
+            prepared_text, frames_after_eos_guess = prepare_text_prompt(chunk)
             frames_after_eos_guess += 2
             effective_frames = (
                 frames_after_eos if frames_after_eos is not None else frames_after_eos_guess
             )
             yield from self._generate_audio_stream_short_text(
                 model_state=model_state,
-                text_to_generate=chunk,
+                text_to_generate=prepared_text,
                 frames_after_eos=effective_frames,
                 copy_state=copy_state,
             )
@@ -803,63 +805,83 @@ def prepare_text_prompt(text: str) -> tuple[str, int]:
     text = text.strip()
     if text == "":
         raise ValueError("Text prompt cannot be empty")
-    text = text.replace("\n", " ").replace("\r", " ").replace("  ", " ")
-    number_of_words = len(text.split())
-    if number_of_words <= 4:
-        frames_after_eos_guess = 3
-    else:
-        frames_after_eos_guess = 1
+    text = text.replace("\r", " ")
+    text = text.replace("\n\n", "\n")
+    text = text.replace("\n", ". ")
+    text = text.replace("--", ", ")
+    text = text.replace(" - ", ", ")
+    while "  " in text:
+        text = text.replace("  ", " ")
 
-    # Make sure it starts with an uppercase letter
     if not text[0].isupper():
         text = text[0].upper() + text[1:]
 
-    # Let's make sure it ends with some kind of punctuation
-    # If it ends with a letter or digit, we add a period.
     if text[-1].isalnum():
         text = text + "."
 
-    # The model does not perform well when there are very few tokens, so
-    # we can add empty spaces at the beginning to increase the token count.
     if len(text.split()) < 5:
         text = " " * 8 + text
 
-    return text, frames_after_eos_guess
+    return text, 2
 
 
 def split_into_best_sentences(tokenizer, text_to_generate: str, max_tokens: int) -> list[str]:
-    text_to_generate, _ = prepare_text_prompt(text_to_generate)
     text_to_generate = text_to_generate.strip()
-    tokens = tokenizer(text_to_generate)
-    list_of_tokens = tokens.tokens[0].tolist()
 
-    _, *end_of_sentence_tokens = tokenizer(".!...?").tokens[0].tolist()
+    paragraphs = []
+    for para in text_to_generate.split("\n"):
+        para = para.strip()
+        if para:
+            if not para[-1] in ".!?":
+                para = para + "."
+            paragraphs.append(para)
 
-    end_of_sentences_indices = [0]
-    previous_was_end_of_sentence_token = False
+    all_sentences = []
+    for para in paragraphs:
+        tokens = tokenizer(para)
+        list_of_tokens = tokens.tokens[0].tolist()
 
-    for token_idx, token in enumerate(list_of_tokens):
-        if token in end_of_sentence_tokens:
-            previous_was_end_of_sentence_token = True
-        else:
-            if previous_was_end_of_sentence_token:
-                end_of_sentences_indices.append(token_idx)
-            previous_was_end_of_sentence_token = False
-    end_of_sentences_indices.append(len(list_of_tokens))
+        _, *end_of_sentence_tokens = tokenizer(".!...?").tokens[0].tolist()
 
-    nb_tokens_and_sentences = []
-    for i in range(len(end_of_sentences_indices) - 1):
-        # let's print
-        start = end_of_sentences_indices[i]
-        end = end_of_sentences_indices[i + 1]
-        text = tokenizer.sp.decode(list_of_tokens[start:end])
-        nb_tokens_and_sentences.append((end - start, text))
+        end_of_sentences_indices = [0]
+        previous_was_end_of_sentence_token = False
+
+        # Check if previous token was a digit (for year protection)
+        previous_was_digit = False
+
+        for token_idx, token in enumerate(list_of_tokens):
+            token_piece = tokenizer.sp.id_to_piece(token)
+            is_digit = token_piece.isdigit()
+
+            if token in end_of_sentence_tokens:
+                # Don't treat period after digit as sentence end (protects years like 1850.)
+                if not previous_was_digit:
+                    previous_was_end_of_sentence_token = True
+            else:
+                if previous_was_end_of_sentence_token:
+                    end_of_sentences_indices.append(token_idx)
+                previous_was_end_of_sentence_token = False
+
+            previous_was_digit = is_digit
+
+        end_of_sentences_indices.append(len(list_of_tokens))
+
+        for i in range(len(end_of_sentences_indices) - 1):
+            start = end_of_sentences_indices[i]
+            end = end_of_sentences_indices[i + 1]
+            text = tokenizer.sp.decode(list_of_tokens[start:end])
+            text = text.strip()
+            if text:
+                all_sentences.append(text)
 
     max_nb_tokens_in_a_chunk = max_tokens
     chunks = []
     current_chunk = ""
     current_nb_of_tokens_in_chunk = 0
-    for nb_tokens, sentence in nb_tokens_and_sentences:
+    for sentence in all_sentences:
+        tokens = tokenizer(sentence)
+        nb_tokens = len(tokens.tokens[0])
+
         if current_chunk == "":
             current_chunk = sentence
             current_nb_of_tokens_in_chunk = nb_tokens

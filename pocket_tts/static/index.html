@@ -32,8 +32,20 @@
         </div>
 
         <div class="bg-white p-4 rounded-lg shadow">
+            <label for="voice-select" class="block text-sm font-medium text-gray-700 mb-2">
+                Select voice:
+            </label>
+            <select
+                id="voice-select"
+                class="w-full border rounded p-2 mb-2"
+            >
+                <option value="">Loading voices...</option>
+            </select>
+        </div>
+
+        <div class="bg-white p-4 rounded-lg shadow">
             <label for="voice-url-input" class="block text-sm font-medium text-gray-700 mb-2">
-                Optional voice URL (leave empty to use default voice):
+                Or enter custom voice URL:
             </label>
             <input
                 type="text"
@@ -43,18 +55,8 @@
                 value="alba"
             />
             <p class="text-xs text-gray-500 mt-1">
-                Supports: http://, https://, or hf:// URLs.<br>
-                You can also use predefined voices:<br>
-                "alba", "marius", "javert", "jean", "fantine", "cosette", "eponine", "azelma".
-                <br/>
-                You can find more voices in our
-                <a
-                    href="https://huggingface.co/kyutai/tts-voices"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    class="text-blue-600 hover:underline"
-                >
-                    voice repository</a>.
+                Supports: http://, https://, or hf:// URLs.<br/>
+                Or upload your own voice below for cloning.
             </p>
         </div>
 
@@ -79,6 +81,34 @@
                     >clean the sample</a
                 >
                 first.
+            </p>
+        </div>
+
+        <div class="bg-white p-4 rounded-lg shadow">
+            <div class="flex items-center mb-2">
+                <input
+                    type="checkbox"
+                    id="use-seed"
+                    class="mr-2"
+                />
+                <label for="use-seed" class="text-sm font-medium text-gray-700">
+                    Use seed for reproducible results
+                </label>
+            </div>
+            <label for="seed-input" class="block text-sm font-medium text-gray-700 mb-2">
+                Random seed:
+            </label>
+            <input
+                type="number"
+                id="seed-input"
+                class="w-full border rounded p-2"
+                placeholder="0"
+                value="0"
+                min="0"
+                disabled
+            />
+            <p class="text-xs text-gray-500 mt-1">
+                Check the box above and specify a seed number to reproduce the same audio.
             </p>
         </div>
 
@@ -109,138 +139,14 @@
     </div>
 
     <script>
-        class StreamingWavPlayer {
-            constructor() {
-                this.audioContext = new (window.AudioContext || window.webkitAudioContext)(
-                    { latencyHint: "playback" }
-                );
-                this.sampleRate = 0;
-                this.numChannels = 0;
-                this.headerParsed = false;
-                this.headerBuffer = new Uint8Array(44);
-                this.headerBytesReceived = 0;
-                this.nextStartTime = 0;
-                this.isPlaying = false;
-                this.minBufferSize = 16384;
-                this.pcmData = new Uint8Array(0);
-            }
-
-            parseWavHeader(header) {
-                const view = new DataView(header.buffer);
-
-                const riff = String.fromCharCode.apply(null, Array.from(header.slice(0, 4)));
-                const wave = String.fromCharCode.apply(null, Array.from(header.slice(8, 12)));
-
-                if (riff !== 'RIFF' || wave !== 'WAVE') {
-                    throw new Error('Invalid WAV file');
-                }
-
-                this.numChannels = view.getUint16(22, true);
-                this.sampleRate = view.getUint32(24, true);
-                const bitsPerSample = view.getUint16(34, true);
-
-                console.log(`WAV Format: ${this.sampleRate}Hz, ${this.numChannels} channels, ${bitsPerSample} bits`);
-
-                this.headerParsed = true;
-            }
-
-            appendPcmData(newData) {
-                const newBuffer = new Uint8Array(this.pcmData.length + newData.length);
-                newBuffer.set(this.pcmData);
-                newBuffer.set(newData, this.pcmData.length);
-                this.pcmData = newBuffer;
-            }
-
-            async tryPlayBuffer() {
-                if (!this.headerParsed || this.pcmData.length < this.minBufferSize) {
-                    return;
-                }
-
-                const bytesPerSample = this.numChannels * 2;
-                const samplesToPlay = Math.floor(this.pcmData.length / bytesPerSample);
-                const bytesToPlay = samplesToPlay * bytesPerSample;
-
-                if (bytesToPlay === 0) return;
-
-                const dataToPlay = this.pcmData.slice(0, bytesToPlay);
-                this.pcmData = this.pcmData.slice(bytesToPlay);
-
-                const audioBuffer = this.audioContext.createBuffer(
-                    this.numChannels,
-                    samplesToPlay,
-                    this.sampleRate
-                );
-
-                const int16Data = new Int16Array(dataToPlay.buffer, dataToPlay.byteOffset, samplesToPlay * this.numChannels);
-
-                for (let channel = 0; channel < this.numChannels; channel++) {
-                    const channelData = audioBuffer.getChannelData(channel);
-                    for (let i = 0; i < samplesToPlay; i++) {
-                        channelData[i] = int16Data[i * this.numChannels + channel] / 32768;
-                    }
-                }
-
-                const source = this.audioContext.createBufferSource();
-                source.buffer = audioBuffer;
-                source.connect(this.audioContext.destination);
-
-                const currentTime = this.audioContext.currentTime;
-                const startTime = Math.max(currentTime, this.nextStartTime);
-
-                source.start(startTime);
-
-                // Track first audio playback
-                if (!this.firstAudioPlayed && window.firstAudioCallback) {
-                    this.firstAudioPlayed = true;
-                    window.firstAudioCallback();
-                }
-
-                this.nextStartTime = startTime + audioBuffer.duration;
-                this.isPlaying = true;
-
-                if (this.pcmData.length >= this.minBufferSize) {
-                    setTimeout(() => this.tryPlayBuffer(), 10);
-                }
-            }
-
-            addChunk(chunk) {
-                if (!this.headerParsed) {
-                    const headerBytesNeeded = 44 - this.headerBytesReceived;
-                    const bytesToCopy = Math.min(headerBytesNeeded, chunk.length);
-
-                    this.headerBuffer.set(
-                        chunk.slice(0, bytesToCopy),
-                        this.headerBytesReceived
-                    );
-
-                    this.headerBytesReceived += bytesToCopy;
-
-                    if (this.headerBytesReceived >= 44) {
-                        this.parseWavHeader(this.headerBuffer);
-
-                        if (chunk.length > bytesToCopy) {
-                            this.appendPcmData(chunk.slice(bytesToCopy));
-                        }
-                    }
-                } else {
-                    this.appendPcmData(chunk);
-                }
-
-                this.tryPlayBuffer();
-            }
-
-            stop() {
-                this.audioContext.close();
-                this.isPlaying = false;
-            }
-        }
-
         // Application state
-        let streamingPlayer = null;
         let currentAudioBlob = null;
 
         // DOM elements
         const textInput = document.getElementById('text-input');
+        const voiceSelect = document.getElementById('voice-select');
+        const voiceUrlInput = document.getElementById('voice-url-input');
+        const voiceWavInput = document.getElementById('voice-wav-input');
         const generateBtn = document.getElementById('generate-btn');
         const generateText = document.getElementById('generate-text');
         const status = document.getElementById('status');
@@ -249,6 +155,61 @@
         const audioSection = document.getElementById('audio-section');
         const audio = document.getElementById('audio');
         const downloadLink = document.getElementById('download-link');
+        const useSeedCheckbox = document.getElementById('use-seed');
+        const seedInput = document.getElementById('seed-input');
+
+        // Seed checkbox handler
+        useSeedCheckbox.addEventListener('change', function() {
+            seedInput.disabled = !this.checked;
+            if (!this.checked) {
+                seedInput.value = 0;
+            }
+        });
+
+        // Voice selection handler
+        voiceSelect.addEventListener('change', function() {
+            const selectedVoice = this.value;
+            if (selectedVoice === 'custom') {
+                voiceUrlInput.value = '';
+                voiceUrlInput.focus();
+            } else if (selectedVoice) {
+                voiceUrlInput.value = selectedVoice;
+            }
+        });
+
+        // Load voices dynamically on page load
+        async function loadVoices() {
+            try {
+                const response = await fetch('/voices');
+                const data = await response.json();
+                const voices = data.voices;
+                
+                voiceSelect.innerHTML = '';
+                
+                // Add predefined voices
+                voices.sort().forEach(voice => {
+                    const option = document.createElement('option');
+                    option.value = voice;
+                    option.textContent = voice.charAt(0).toUpperCase() + voice.slice(1);
+                    voiceSelect.appendChild(option);
+                });
+                
+                // Add custom option
+                const customOption = document.createElement('option');
+                customOption.value = 'custom';
+                customOption.textContent = 'Custom URL / Upload';
+                voiceSelect.appendChild(customOption);
+                
+                // Set default voice
+                if (voices.includes('fantine')) {
+                    voiceSelect.value = 'fantine';
+                    voiceUrlInput.value = 'fantine';
+                }
+            } catch (error) {
+                console.error('Error loading voices:', error);
+                voiceSelect.innerHTML = '<option value="custom">Custom URL / Upload</option>';
+            }
+        }
 
         // Event listeners
         generateBtn.addEventListener('click', generateAudio);
@@ -272,25 +233,6 @@
                 return;
             }
 
-            // Stop any currently playing audio
-            if (streamingPlayer) {
-                streamingPlayer.stop();
-                streamingPlayer = null;
-            }
-
-            // Track timing
-            const startTime = performance.now();
-            let firstAudioTime = null;
-
-            // Set callback for first audio
-            window.firstAudioCallback = () => {
-                if (!firstAudioTime) {
-                    firstAudioTime = performance.now();
-                    const timeToFirstAudio = ((firstAudioTime - startTime) / 1000).toFixed(2);
-                    showStatus(`First audio in ${timeToFirstAudio}s...`, true);
-                }
-            };
-
             // Update UI
             generateBtn.disabled = true;
             generateText.textContent = 'Generating...';
@@ -313,6 +255,12 @@
                     formData.append('voice_url', voiceUrl);
                 }
 
+                // Add seed parameter only when checkbox is checked
+                if (useSeedCheckbox.checked) {
+                    const seed = parseInt(seedInput.value) || 0;
+                    formData.append('seed', seed);
+                }
+
                 const response = await fetch('/tts', {
                     method: 'POST',
                     body: formData
@@ -322,35 +270,8 @@
                     throw new Error(`Server error: ${response.status}`);
                 }
 
-                // Clone the response for both streaming and blob collection
-                const responseForPlayback = response.clone();
-                const responseForHistory = response.clone();
-
-                // Start streaming playback
-                const reader = responseForPlayback.body.getReader();
-                streamingPlayer = new StreamingWavPlayer();
-
-                const processStream = async () => {
-                    try {
-                        while (true) {
-                            const { done, value } = await reader.read();
-                            if (done) break;
-
-                            if (value) {
-                                streamingPlayer.addChunk(value);
-                            }
-                        }
-                    } catch (e) {
-                        console.error('Error processing stream:', e);
-                    }
-                };
-
-                // Start processing the stream
-                processStream();
-
                 // Also collect the full blob for download/audio element
-                const blob = await responseForHistory.blob();
-                const totalTime = ((performance.now() - startTime) / 1000).toFixed(2);
+                const blob = await response.blob();
                 currentAudioBlob = blob;
 
                 // Update UI with audio
@@ -360,12 +281,8 @@
                 // Wait for audio metadata to load to get duration
                 audio.addEventListener('loadedmetadata', () => {
                     const audioDuration = audio.duration;
-                    const speedRatio = (audioDuration / parseFloat(totalTime)).toFixed(1);
-
-                    const timeToFirst = firstAudioTime ? ((firstAudioTime - startTime) / 1000).toFixed(2) : 'N/A';
-
                     showStatus(
-                        `✨ First audio: ${timeToFirst}s | Total: ${totalTime}s | ${speedRatio}x faster than real-time`,
+                        `✨ Audio generated! Duration: ${audioDuration.toFixed(2)}s`,
                         false
                     );
                 });
@@ -388,6 +305,7 @@
         // Focus on text input when page loads
         window.addEventListener('load', () => {
             textInput.focus();
+            loadVoices();
         });
     </script>
 </body>
